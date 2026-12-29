@@ -54,6 +54,8 @@ for _t in range(1, 16):
 
 
 def load_tables():
+    # tables.txt is a single unwrapped base64 line (one trailing newline);
+    # b64decode tolerates either wrapping, so the decoded blob is identical.
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.txt")
     with open(path, "rb") as fh:
         blob = zlib.decompress(base64.b64decode(fh.read()))
