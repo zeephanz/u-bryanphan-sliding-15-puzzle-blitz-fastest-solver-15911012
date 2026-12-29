@@ -1,241 +1,190 @@
-"""Exact fastest solver for the sliding 15-puzzle.
+"""Exact 15-puzzle solver: A* over additive pattern-database heuristics.
 
-Method (exact search, no guessing):
-  Two additive disjoint pattern-database (PDB) partitions of the 15 tiles,
-  sharing one group, so five tables in table.txt:
-      partition A: {1,5,9,13,10} {2,6,3,7,4} {11,15,8,12,14}
-      partition B: {1,2,3,4,7}   {5,6,9,10,13} {11,15,8,12,14} (shared)
-  For a group, the exact PDB value is the fewest moves of that group's own
-  tiles needed to bring them home with the blank ending on its home cell
-  (0-1 BFS over group-tile positions + blank position, a move costing 1
-  exactly when the moved tile belongs to the group).  Summing one partition
-  lower-bounds any solution: projecting a solution onto a group gives an
-  abstract path to that goal costing exactly the moves of that group's
-  tiles, and every move slides a tile of exactly one group.
-  The stored table holds, per group, (that value - the group's Manhattan
-  distance) minimised over the blank positions inside one of three regions
-  of the board (top half, bottom-left quadrant, bottom-right quadrant);
-  minimising over a set containing the true blank position can only lower
-  the value, so Manhattan + stored deltas, and the maximum over the two
-  partitions, never overestimate the true distance (admissible).  Three
-  regions instead of four quadrants keep the tables (and their load time)
-  a quarter smaller for a negligible loss of bound strength, and the two
-  partition sums are updated incrementally along each move: only the moved
-  tile's groups change unless the blank crosses a region boundary.
-  Every (blank, neighbour, tile) move's index deltas are precomputed
-  once at start-up, so the search loop itself does no per-move index
-  arithmetic beyond the table readings.  A node's Manhattan distance is
-  not stored: it is f - g minus
-  the larger partition sum, read back from its bucket on expansion.
-  A* (bucket queue by f = g + h, largest g first inside a bucket, best-g
-  table with reopening) expands boards until the goal is generated from a
-  board popped with the smallest f; with an admissible h that proves no
-  shorter solution exists, so the printed number is the exact minimum.
+Three disjoint 5-5-5 tile partitions are used, each also read on the
+board mirrored across the main diagonal, giving six heuristic readings.
+For every group of five tiles a precomputed table (tables.txt, base64 of
+zlib-compressed bytes) stores, for each placement of the group's tiles,
+how many moves beyond the group's Manhattan distance are needed to bring
+those tiles home in the abstraction where the blank may start anywhere
+and moves of other tiles are free.  That value plus the full Manhattan
+distance is an admissible lower bound for each reading; the maximum of
+the six readings guides an exact A* search (bucket queue by f, with
+reopening, since the bound is admissible but not consistent).  The
+search stops only when the solved board is removed from the queue, so
+the reported number of moves is proven optimal by the search itself.
 """
-import base64
-import lzma
 import os
 import sys
+import zlib
+import base64
 
-_GROUPS = ((1, 5, 9, 13, 10), (2, 6, 3, 7, 4), (11, 15, 8, 12, 14),
-           (1, 2, 3, 4, 7), (5, 6, 9, 10, 13))
-# Blank region of each cell (0 top half, 1 bottom-left, 2 bottom-right),
-# as a table offset.
-_REG = tuple((0 if p < 8 else 1 + ((p & 3) >> 1)) << 20 for p in range(16))
-_MD = [None] + [tuple(abs(p // 4 - (t - 1) // 4) + abs(p % 4 - (t - 1) % 4)
-                      for p in range(16)) for t in range(1, 16)]
-# Per tile: (group in A, index weight in A, packed shift in A,
-#            group in B, index weight in B, packed shift in B)
-_INFO = [None] * 16
+PARTS = [
+    [[1, 2, 3, 5, 6], [4, 7, 8, 11, 12], [9, 10, 13, 14, 15]],
+    [[1, 2, 3, 4, 8], [5, 9, 13, 14, 15], [6, 7, 10, 11, 12]],
+    [[1, 2, 3, 6, 7], [4, 8, 11, 12, 15], [5, 9, 10, 13, 14]],
+]
+MIRROR = [0] + [((t - 1) % 4) * 4 + (t - 1) // 4 + 1 for t in range(1, 16)]
+MIRPOS = [(p % 4) * 4 + p // 4 for p in range(16)]
+
+NEIGH = []
+for _p in range(16):
+    _r, _c = _p // 4, _p % 4
+    _ns = []
+    if _r > 0:
+        _ns.append(_p - 4)
+    if _r < 3:
+        _ns.append(_p + 4)
+    if _c > 0:
+        _ns.append(_p - 1)
+    if _c < 3:
+        _ns.append(_p + 1)
+    NEIGH.append(tuple(_ns))
+
+# MD[t][cell*16+blank]: change in Manhattan distance when tile t slides
+# from cell into blank.
+MD = [[0] * 256 for _ in range(16)]
 for _t in range(1, 16):
-    _a = _b = None
-    for _gi, _tiles in enumerate(_GROUPS):
-        if _t in _tiles:
-            _e = (_gi, 16 ** _tiles.index(_t), 20 * _gi)
-            if _gi < 3:
-                _a = _e
-            if _gi > 1:
-                _b = _e
-    _INFO[_t] = _a + _b
-# Per blank cell, per neighbour cell (same order as a plain neighbour
-# list): (neighbour, its packed shift, its region offset, whether the
-# region is unchanged, per-tile move data).  Per tile: (group in A, index
-# delta in A, packed shift in A, group in B, index delta in B, packed
-# shift in B, Manhattan delta, packed-index delta for both partitions).
-_NEIGH = []
-for _blank in range(16):
-    _lst = []
-    for _nb in (_blank - 4, _blank + 4, _blank - 1, _blank + 1):
-        if not (0 <= _nb < 16 and abs(_nb // 4 - _blank // 4)
-                + abs(_nb % 4 - _blank % 4) == 1):
-            continue
-        _bytile = [None] * 16
-        for _tile in range(1, 16):
-            _gi, _w, _sh, _gj, _w2, _sh2 = _INFO[_tile]
-            _d = (_blank - _nb) * _w
-            _d2 = (_blank - _nb) * _w2
-            _pd = (_d << _sh) + (_d2 << _sh2) if _sh != _sh2 else (_d << _sh)
-            _bytile[_tile] = (_gi, _d, _sh, _gj, _d2, _sh2,
-                              _MD[_tile][_blank] - _MD[_tile][_nb], _pd)
-        _lst.append((_nb, 4 * _nb, _REG[_nb], _REG[_nb] == _REG[_blank],
-                     tuple(_bytile)))
-    _NEIGH.append(tuple(_lst))
-_NEIGH = tuple(_NEIGH)
+    _gr, _gc = (_t - 1) // 4, (_t - 1) % 4
+    for _a in range(16):
+        for _b in range(16):
+            MD[_t][_a * 16 + _b] = (
+                abs(_b // 4 - _gr) + abs(_b % 4 - _gc)
+                - abs(_a // 4 - _gr) - abs(_a % 4 - _gc)
+            )
 
 
-def _load_tables():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'table.txt')
-    with open(path, 'rb') as fh:
-        lines = fh.read().split()
-    filt = [{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20, "lc": 0,
-             "lp": 0, "pb": 0}]
-    return [lzma.decompress(base64.b64decode(x), format=lzma.FORMAT_RAW,
-                             filters=filt) for x in lines]
+def load_tables():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.txt")
+    with open(path, "rb") as fh:
+        blob = zlib.decompress(base64.b64decode(fh.read()))
+    tables = []
+    step = 1 << 20
+    for i in range(9):
+        tables.append(blob[i * step:(i + 1) * step])
+    return tables
 
 
-_TAB0, _TAB1, _TAB2, _TAB3, _TAB4 = _load_tables()
+TABLES = load_tables()
+
+# Readings 0..5: partition r//2, mirrored when r is odd.  For each tile,
+# INFO[t] = (idx0, tab0, idx1, tab1, ..., idx5, tab5) where idx is the
+# slot of that tile's group code in the codes tuple and tab its table.
+# DELTAS[t][cell*16+blank] = the six code increments for that slide.
+INFO = [None] * 16
+DELTAS = [None] * 16
+for _t in range(1, 16):
+    _info = []
+    _shifts = []
+    for _r in range(6):
+        _part = PARTS[_r // 2]
+        _tile = MIRROR[_t] if _r % 2 else _t
+        for _gi, _g in enumerate(_part):
+            if _tile in _g:
+                _info.append(_r * 3 + _gi)
+                _info.append(TABLES[(_r // 2) * 3 + _gi])
+                _shifts.append(4 * _g.index(_tile))
+                break
+    INFO[_t] = tuple(_info)
+    _deltas = []
+    for _cell in range(16):
+        for _blank in range(16):
+            _d = []
+            for _r in range(6):
+                if _r % 2:
+                    _d.append((MIRPOS[_blank] - MIRPOS[_cell]) << _shifts[_r])
+                else:
+                    _d.append((_blank - _cell) << _shifts[_r])
+            _deltas.append(tuple(_d))
+    DELTAS[_t] = _deltas
 
 
 def solve(board):
     pos = [0] * 16
-    state = 0
-    for p, t in enumerate(board):
-        pos[t] = p
-        state |= t << (4 * p)
+    for i, t in enumerate(board):
+        pos[t] = i
     blank = pos[0]
-    manh = 0
+    md = 0
     for t in range(1, 16):
-        manh += _MD[t][pos[t]]
-    if manh == 0:
+        p = pos[t]
+        md += abs(p // 4 - (t - 1) // 4) + abs(p % 4 - (t - 1) % 4)
+    if md == 0:
         return 0
-    packed = 0
-    cs = [0] * 5
-    for gi, tiles in enumerate(_GROUPS):
-        c = 0
-        w = 1
-        for t in tiles:
-            c += pos[t] * w
-            w <<= 4
-        cs[gi] = c
-        packed |= c << (20 * gi)
-    base = _REG[blank]
-    s1 = _TAB0[base + cs[0]] + _TAB1[base + cs[1]] + _TAB2[base + cs[2]]
-    s2 = _TAB3[base + cs[3]] + _TAB4[base + cs[4]] + _TAB2[base + cs[2]]
-    h = manh + (s1 if s1 > s2 else s2)
-    buckets = [None] * 256
-    maxg = [-1] * 256
-    b = [None] * 90
-    buckets[h] = b
-    b[0] = [(state, blank, -1, packed, s1, s2)]
-    maxg[h] = 0
-    best = {state: 0}
-    best_get = best.get
-    curf = h
-    mask = (1 << 20) - 1
-    tab0, tab1, tab2, tab3, tab4 = _TAB0, _TAB1, _TAB2, _TAB3, _TAB4
-    neigh = _NEIGH
-    while True:
-        while buckets[curf] is None or maxg[curf] < 0:
-            curf += 1
-        b = buckets[curf]
-        mg = maxg[curf]
-        while mg >= 0 and not b[mg]:
-            mg -= 1
-        maxg[curf] = mg
-        if mg < 0:
-            continue
-        state, blank, prev, packed, s1, s2 = b[mg].pop()
-        if best[state] < mg:
-            continue
-        manh = curf - mg - (s1 if s1 > s2 else s2)
-        ng = mg + 1
-        shb = 4 * blank
-        for nb, shnb, base, same, bytile in neigh[blank]:
-            if nb == prev:
-                continue
-            tile = (state >> shnb) & 15
-            gi, d, sh, gj, d2, sh2, mdd, pd = bytile[tile]
-            nmanh = manh + mdd
-            if nmanh == 0:
-                return ng
-            ns = state ^ (tile << shb) ^ (tile << shnb)
-            if best_get(ns, 999) <= ng:
-                continue
-            if same:
-                # Only the moved tile's group in each partition changes.
-                if gi == 0:
-                    c0 = packed & mask
-                    ns1 = s1 - tab0[base + c0] + tab0[base + c0 + d]
-                elif gi == 1:
-                    c1 = (packed >> 20) & mask
-                    ns1 = s1 - tab1[base + c1] + tab1[base + c1 + d]
-                else:
-                    c2 = (packed >> 40) & mask
-                    dd = tab2[base + c2 + d] - tab2[base + c2]
-                    ns1 = s1 + dd
-                    ns2 = s2 + dd
-                if gi != 2:
-                    if gj == 3:
-                        c3 = (packed >> 60) & mask
-                        ns2 = s2 - tab3[base + c3] + tab3[base + c3 + d2]
-                    elif gj == 4:
-                        c4 = packed >> 80
-                        ns2 = s2 - tab4[base + c4] + tab4[base + c4 + d2]
-                    else:
-                        c2 = (packed >> 40) & mask
-                        ns2 = s2 - tab2[base + c2] + tab2[base + c2 + d2]
+    codes = [0] * 18
+    dsums = [0] * 6
+    for r in range(6):
+        part = PARTS[r // 2]
+        s = 0
+        for gi, g in enumerate(part):
+            code = 0
+            if r % 2:
+                for i, t in enumerate(g):
+                    code |= MIRPOS[pos[MIRROR[t]]] << (4 * i)
             else:
-                c0 = packed & mask
-                c1 = (packed >> 20) & mask
-                c2 = (packed >> 40) & mask
-                c3 = (packed >> 60) & mask
-                c4 = packed >> 80
-                tt2 = tab2[base + (c2 + d if gi == 2 else c2)]
-                ns1 = ((tab0[base + c0 + d] if gi == 0 else tab0[base + c0])
-                       + (tab1[base + c1 + d] if gi == 1 else tab1[base + c1])
-                       + tt2)
-                ns2 = ((tab3[base + c3 + d2] if gj == 3 else tab3[base + c3])
-                       + (tab4[base + c4 + d2] if gj == 4 else tab4[base + c4])
-                       + tt2)
-            best[ns] = ng
-            nf = ng + nmanh + (ns1 if ns1 > ns2 else ns2)
-            bb = buckets[nf]
-            if bb is None:
-                bb = buckets[nf] = [None] * 90
-            lst = bb[ng]
-            if lst is None:
-                lst = bb[ng] = []
-            lst.append((ns, nb, blank, packed + pd, ns1, ns2))
-            if ng > maxg[nf]:
-                maxg[nf] = ng
-            if nf < curf:
-                curf = nf
+                for i, t in enumerate(g):
+                    code |= pos[t] << (4 * i)
+            codes[r * 3 + gi] = code
+            s += TABLES[(r // 2) * 3 + gi][code]
+        dsums[r] = s
+    bint = 0
+    for i, t in enumerate(board):
+        bint |= t << (4 * i)
+    buckets = [[] for _ in range(160)]
+    start_f = md + max(dsums)
+    buckets[start_f].append((bint, blank, 0, md, tuple(codes), tuple(dsums)))
+    seen = {bint: 0}
+    curf = start_f
+    neigh = NEIGH
+    info_all = INFO
+    deltas_all = DELTAS
+    md_all = MD
+    while True:
+        while not buckets[curf]:
+            curf += 1
+        board_i, blank, g, md, codes, dsums = buckets[curf].pop()
+        if seen.get(board_i, 999) < g:
+            continue
+        if md == 0:
+            return g
+        ng = g + 1
+        for cell in neigh[blank]:
+            t = (board_i >> (4 * cell)) & 15
+            nb = board_i + (t << (4 * blank)) - (t << (4 * cell))
+            if seen.get(nb, 999) <= ng:
+                continue
+            seen[nb] = ng
+            nmd = md + md_all[t][cell * 16 + blank]
+            (i0, ta, i1, tb, i2, tc, i3, td, i4, te, i5, tf) = info_all[t]
+            d0, d1, d2, d3, d4, d5 = deltas_all[t][cell * 16 + blank]
+            ncodes = list(codes)
+            nds = list(dsums)
+            old = ncodes[i0]; new = old + d0; ncodes[i0] = new; nds[0] += ta[new] - ta[old]
+            old = ncodes[i1]; new = old + d1; ncodes[i1] = new; nds[1] += tb[new] - tb[old]
+            old = ncodes[i2]; new = old + d2; ncodes[i2] = new; nds[2] += tc[new] - tc[old]
+            old = ncodes[i3]; new = old + d3; ncodes[i3] = new; nds[3] += td[new] - td[old]
+            old = ncodes[i4]; new = old + d4; ncodes[i4] = new; nds[4] += te[new] - te[old]
+            old = ncodes[i5]; new = old + d5; ncodes[i5] = new; nds[5] += tf[new] - tf[old]
+            bf = ng + nmd + max(nds)
+            if bf < curf:
+                curf = bf
+            buckets[bf].append((nb, cell, ng, nmd, tuple(ncodes), tuple(nds)))
 
 
 def main():
-    in_path = None
-    if os.path.isdir('/input'):
-        for name in sorted(os.listdir('/input')):
-            if name.endswith('.in'):
-                in_path = os.path.join('/input', name)
-                break
-    if in_path is not None:
-        with open(in_path, 'rb') as fh:
-            data = fh.read()
+    if len(sys.argv) > 2:
+        in_path, out_path = sys.argv[1], sys.argv[2]
     else:
-        data = sys.stdin.buffer.read()
-    nums = list(map(int, data.split()))
-    out = [str(solve(nums[i:i + 16])) for i in range(0, len(nums), 16)]
-    text = '\n'.join(out) + ('\n' if out else '')
-    if in_path is not None:
-        os.makedirs('/output', exist_ok=True)
-        out_path = os.path.join(
-            '/output', os.path.basename(in_path)[:-3] + '.out')
-        with open(out_path, 'w') as fh:
-            fh.write(text)
-    else:
-        sys.stdout.write(text)
+        names = [n for n in os.listdir("/input") if n.endswith(".in")]
+        name = names[0]
+        in_path = os.path.join("/input", name)
+        out_path = os.path.join("/output", name[:-3] + ".out")
+    with open(in_path) as fh:
+        nums = list(map(int, fh.read().split()))
+    answers = []
+    for i in range(0, len(nums), 16):
+        answers.append(str(solve(nums[i:i + 16])))
+    with open(out_path, "w") as fh:
+        fh.write("\n".join(answers) + "\n")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
